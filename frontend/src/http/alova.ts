@@ -27,7 +27,7 @@ export interface RequestMeta {
   rawAuth?: boolean
   /** 出错时是否自动 toast（默认 true）。 */
   toast?: boolean
-  /** 401 时是否跳过“清态并跳转登录页”（用于启动时静默探测会话）。 */
+  /** 401 时是否跳过"清态并跳转登录页"（用于启动时静默探测会话）。 */
   skipAuthRedirect?: boolean
   [key: string]: unknown
 }
@@ -65,10 +65,66 @@ function pickMessage(raw: unknown): string {
   return (raw as ApiEnvelope | null | undefined)?.message || ''
 }
 
+// #ifndef H5
+/**
+ * 全局 hook uni.request / uni.uploadFile / uni.downloadFile：
+ * 为每个请求 taskInstance 注入 onHeadersReceived 监听，捕获原始响应头并挂到
+ * response._rawHeaders 上。adapter-uniapp 的 requestAdapter 闭包持有
+ * taskInstance 但不向外暴露，因此这里在更底层 hook。
+ *
+ * 三路 Cookie 兜底链路：
+ *   1. response.header['set-cookie'] —— 微信小程序会剥离，通常为空
+ *   2. response.cookies              —— 基础库 2.10.0+，真机旧版可能拿不到
+ *   3. response._rawHeaders          —— onHeadersReceived 捕获，最可靠
+ */
+function installRawHeadersHook() {
+  const patchFn = <T extends (...args: any[]) => any>(
+    name: 'request' | 'uploadFile' | 'downloadFile',
+  ) => {
+    const original = (uni as any)?.[name]
+    if (typeof original !== 'function') {
+      return
+    }
+
+    ;(uni as any)[name] = function (options: any) {
+      const rawHeadersHolder: { value: any } = { value: null }
+
+      // 包装 success 回调：把捕获到的原始响应头挂到 response 上
+      const originalSuccess = options.success
+      const wrappedOptions = {
+        ...options,
+        success: (res: any) => {
+          if (rawHeadersHolder.value != null)
+            res._rawHeaders = rawHeadersHolder.value
+          originalSuccess?.(res)
+        },
+      }
+
+      const task = original.call(uni, wrappedOptions)
+
+      // hook onHeadersReceived（基础库 1.9.6+；H5 端 uni.request 返回 Promise 没有这个方法）
+      if (task && typeof task.onHeadersReceived === 'function') {
+        task.onHeadersReceived((headers: any) => {
+          rawHeadersHolder.value = headers
+        })
+      }
+
+      return task
+    }
+  }
+
+  patchFn('request')
+  patchFn('uploadFile')
+  patchFn('downloadFile')
+}
+installRawHeadersHook()
+// #endif
+
 /**
  * alova 请求实例（Cookie 会话模式）。
  * - beforeRequest 不注入 Authorization，会话完全由 HttpOnly Cookie 承载；
  * - responded 解析后端统一结构，code !== 'OK' 抛错，HTTP 401 清态跳登录。
+ * - 非 H5 端三路 Cookie 兜底：header.set-cookie + res.cookies + onHeadersReceived 原始头。
  */
 const alovaInstance = createAlova({
   baseURL,
@@ -101,7 +157,12 @@ const alovaInstance = createAlova({
 
       // #ifndef H5
       // 小程序/App：落盘 Set-Cookie（登录下发、会话轮换都依赖此步）
-      cookieJar.saveFromResponseHeaders(response?.header)
+      // 三路兜底：header.set-cookie + res.cookies + onHeadersReceived 原始头
+      cookieJar.saveFromResponse(
+        response?.header,
+        response?.cookies as string[] | undefined,
+        (response as any)?._rawHeaders,
+      )
       // #endif
 
       // 上传/下载请求原样返回，交由调用方处理

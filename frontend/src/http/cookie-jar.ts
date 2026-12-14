@@ -8,8 +8,12 @@
  */
 
 const STORAGE_KEY = 'auth-cookies'
-/** 只持久化 Better Auth 自己写入的 Cookie，避免污染/膨胀本地存储。 */
-const COOKIE_NAME_ALLOWLIST = /^better-auth(?:[.-]|$)/
+/**
+ * 只持久化 Better Auth 自己写入的 Cookie。
+ * Better Auth 会根据 advanced.useSecureCookies 动态加 __Secure- 或 __Host- 前缀，
+ * 所以匹配规则必须跳过前缀再校验，避免 https/生产环境被误过滤。
+ */
+const COOKIE_NAME_ALLOWLIST = /^(?:__(?:Secure|Host)-)?better-auth(?:[.-]|$)/
 
 interface StoredCookie {
   name: string
@@ -78,38 +82,92 @@ function parseSetCookie(chunk: string): StoredCookie | null {
   return { name, value, expiresAt }
 }
 
-export const cookieJar = {
-  /** 从 uni.request 响应头中提取并合并 Set-Cookie。 */
-  saveFromResponseHeaders(headers: HeaderBag) {
-    if (!headers)
-      return
-    const rawChunks: string[] = []
+/**
+ * 从各种可能的响应头中收集原始 Set-Cookie 字串。
+ * 三路来源：
+ *   1. headers      — uni.request 响应 header 对象（微信小程序把 set-cookie 剥离出去，多数为空）
+ *   2. cookies      — res.cookies 字符串数组（基础库 ≥ 2.10.0，真机旧版可能为空）
+ *   3. rawHeaders   — onHeadersReceived 回调捕获的原始响应头（最可靠，基础库无关）
+ */
+function collectRawSetCookie(
+  headers: HeaderBag,
+  cookies: string[] | undefined,
+  rawHeaders: HeaderBag,
+): string[] {
+  const chunks: string[] = []
+
+  // 来源 1：uni.request header 对象
+  if (headers) {
     for (const [key, val] of Object.entries(headers)) {
       if (key.toLowerCase() !== 'set-cookie' || val == null)
         continue
       if (Array.isArray(val))
-        rawChunks.push(...val)
-      else rawChunks.push(...splitSetCookieHeader(String(val)))
+        chunks.push(...val)
+      else
+        chunks.push(...splitSetCookieHeader(String(val)))
     }
-    if (!rawChunks.length)
-      return
+  }
 
-    const now = Date.now()
-    const merged = new Map<string, StoredCookie>()
-    for (const c of readAll()) {
-      if (!c.expiresAt || c.expiresAt > now)
-        merged.set(c.name, c)
-    }
-    for (const chunk of rawChunks) {
-      const parsed = parseSetCookie(chunk)
-      if (!parsed)
+  // 来源 2：res.cookies 数组
+  if (Array.isArray(cookies)) {
+    chunks.push(...cookies)
+  }
+
+  // 来源 3：onHeadersReceived 原始响应头
+  if (rawHeaders) {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (key.toLowerCase() !== 'set-cookie' || val == null)
         continue
-      // value 为空且已过期：删除该 Cookie
-      if (parsed.expiresAt !== 0 && parsed.expiresAt <= now)
-        merged.delete(parsed.name)
-      else merged.set(parsed.name, parsed)
+      if (Array.isArray(val))
+        chunks.push(...val)
+      else
+        chunks.push(...splitSetCookieHeader(String(val)))
     }
-    writeAll(Array.from(merged.values()))
+  }
+
+  return chunks
+}
+
+function mergeAndPersist(rawChunks: string[]) {
+  if (!rawChunks.length)
+    return
+  const now = Date.now()
+  const merged = new Map<string, StoredCookie>()
+  for (const c of readAll()) {
+    if (!c.expiresAt || c.expiresAt > now)
+      merged.set(c.name, c)
+  }
+  for (const chunk of rawChunks) {
+    const parsed = parseSetCookie(chunk)
+    if (!parsed)
+      continue
+    // value 为空且已过期：删除该 Cookie
+    if (parsed.expiresAt !== 0 && parsed.expiresAt <= now)
+      merged.delete(parsed.name)
+    else
+      merged.set(parsed.name, parsed)
+  }
+  writeAll(Array.from(merged.values()))
+}
+
+export const cookieJar = {
+  /**
+   * 从响应中提取并合并 Cookie。
+   * 非 H5 端（小程序/App）三路来源全部收集后统一解析；
+   * H5 端仅传 headers 即可（浏览器同源不会剥离 Set-Cookie）。
+   */
+  saveFromResponse(
+    headers: HeaderBag,
+    cookies?: string[] | undefined,
+    rawHeaders?: HeaderBag,
+  ) {
+    const chunks = collectRawSetCookie(headers, cookies, rawHeaders)
+    mergeAndPersist(chunks)
+  },
+
+  /** 从 uni.request 响应头中提取并合并 Set-Cookie（保留向后兼容）。 */
+  saveFromResponseHeaders(headers: HeaderBag) {
+    this.saveFromResponse(headers)
   },
 
   /** 拼请求用 Cookie 头；无有效 Cookie 时返回空串。 */
